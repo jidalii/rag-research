@@ -1,5 +1,6 @@
 from .base import Method
 from .hipporag import HippoRAG
+from .hipporag2 import HippoRAG2
 from .raptor import Raptor
 from .simple import FullContext, LLMOnly, LLMOnlyDecomposed, Oracle
 from .vanilla_dos_slot import DOSRAG, SlotRAG, VanillaRAG
@@ -13,6 +14,7 @@ REGISTRY: dict[str, type[Method]] = {
     FullContext.name: FullContext,
     Raptor.name: Raptor,
     HippoRAG.name: HippoRAG,
+    HippoRAG2.name: HippoRAG2,
     Oracle.name: Oracle,
     LLMOnlyDecomposed.name: LLMOnlyDecomposed,
 }

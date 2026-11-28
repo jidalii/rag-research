@@ -207,6 +207,71 @@ Only `synonym_threshold`, `ner_max_tokens`, `openie_max_tokens` and `seed` affec
 the index (the cache key). Not yet implemented: HippoRAG's node-specificity (IDF)
 weighting and IRCoT-style multi-step retrieval.
 
+## HippoRAG 2
+
+`ragbench/methods/hipporag2.py` is HippoRAG 2 (Gutiérrez et al., 2025;
+[arXiv:2502.14802](https://arxiv.org/abs/2502.14802)), method `hipporag2`. It
+reuses v1's per-passage OpenIE extraction (`HippoRAG._extract`), entity graph
+(`build_graph`), synonymy (`HippoRAG._add_synonym_edges`) and context builder
+(`HippoRAG._build_context`), and adds the pieces that make HippoRAG 2 retrieve
+better:
+
+1. **Passage nodes + passage↔entity edges.** The graph keeps the v1 entity nodes
+   and relation/synonym edges, and adds one node per corpus passage. A passage
+   connects to every entity that appears in its NER list or as the subject/object
+   of one of its triples (edge weight 1.0, deduped). The passage nodes are added to
+   the combined graph at query time.
+2. **Dense fact retrieval + a frozen DSPy-compiled fact filter.** Each triple is a
+   "fact"; facts are embedded and the top `fact_top_k` by cosine similarity to the
+   question become candidates. Those candidates go through a fact filter whose
+   prompt is the **already-compiled** DSPy artifact from the upstream repo
+   (`src/hipporag/prompts/filter_default_prompt.py`): a system instruction with an
+   embedded JSON schema note plus 10 few-shot demos, reproduced verbatim in
+   `ragbench/prompts.py`. It is **not fine-tuned at runtime** — the authors compiled
+   it offline (for Llama-3.3-70B) and we replay it verbatim on our LLMs. The reply
+   is parsed by splitting on the `[[ ## field ## ]]` headers (replicating
+   `rerank.DSPyFilter.parse_filter`) and mapping each returned fact back to its
+   closest candidate tuple with `difflib`, so case/whitespace drift still resolves
+   to the original triple (`parse_filtered_facts`). With `filter_facts=False` the
+   top `link_top_k` candidates are kept instead.
+3. **PPR seeded by facts *and* every passage.** The surviving facts' subject/object
+   entity nodes seed PPR, weighted by `fact_score / entity_chunk_count` (specificity
+   weighting: an entity in many passages gets less seed mass). Then, per the paper
+   (§6.2, "all passage nodes are also taken as seed nodes"), **every** passage node
+   is seeded with its normalized DPR similarity to the question scaled by
+   `passage_node_weight` — there is no `dpr > 0` guard, so only the single
+   global-minimum passage (sent to exactly 0 by min-max normalization) is unseeded,
+   matching upstream. Fact-entity seeds and passage seeds form one personalization
+   vector; PPR runs over the combined entity+passage graph.
+4. **Passage scoring.** A passage's score is the PPR mass on its own passage node
+   plus the mass routed through the entities it contains (v1's `score_passages` on
+   the entity-node subset of the PPR result). The top-k become context;
+   `retrieved_pids` are those placed in context, `retrieved_pids_expanded` is every
+   positively-ranked passage.
+5. **DPR fallback.** If the filter keeps no facts (or the personalization ends up
+   with no positive mass), retrieval falls back to pure DPR ranking of passages and
+   `used_dpr_fallback=True`. Because all passages are seeded whenever there is a
+   query embedding, the fact-present path essentially never hits the empty-
+   personalization case; the no-kept-facts fallback is what normally triggers.
+
+Diagnostics per question: `num_candidate_facts`, `num_facts_kept`,
+`used_dpr_fallback`, `context_tokens`, plus the shared `retrieval_recall` /
+`retrieval_recall_expanded`.
+
+Params (defaults): `synonym_threshold=0.8`, `top_k=10`, `ppr_damping=0.5`,
+`ppr_max_iter=100`, `ppr_tol=1e-6`, `link_top_k=5`, `fact_top_k=20`,
+`passage_node_weight=0.05`, `filter_facts=True`, `max_context_tokens=2000`,
+`filter_max_tokens=1024`. Only `synonym_threshold`, `ner_max_tokens`,
+`openie_max_tokens` and `seed` affect the index (the cache key).
+
+**Faithfulness caveats.** (a) **One shared SBERT embedder** serves fact-DPR,
+passage-DPR and synonymy; upstream uses stronger and distinct retrievers, so
+absolute retrieval quality here is a lower bound. (b) **PPR via NetworkX** rather
+than upstream's igraph (same alpha/personalization semantics). (c) **Synonymy keeps
+upstream's only entity filter** — an entity whose alphanumeric form is ≤2 characters
+never participates — so date↔date and number↔number synonym edges are *reproduced,
+not fixed*; this is a known upstream noise source we match rather than patch.
+
 ## Adding a method (GraphRAG, vanilla RAG, ...)
 
 Every method gets the same questions, corpus, QA prompt, metrics and token accounting

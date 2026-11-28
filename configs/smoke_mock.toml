@@ -44,3 +44,8 @@ num_layers = 2
 name = "hipporag"             # HippoRAG: OpenIE graph + Personalized PageRank
 synonym_threshold = 0.8
 top_k = 10
+
+[[methods]]
+name = "hipporag2"           # HippoRAG 2: passage nodes + dense fact filter + PPR
+synonym_threshold = 0.8
+top_k = 10

@@ -27,12 +27,22 @@ IRCoT-style multi-step retrieval.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
+
+
+def _too_short_for_synonym(entity: str) -> bool:
+    """Upstream HippoRAG's only synonymy entity filter: skip an entity whose
+    alphanumeric-only form is 2 characters or fewer (drops junk like "a", "US",
+    bare punctuation). Note: this does NOT exclude dates or numbers, so date<->date
+    synonym edges still occur -- a known, undocumented noise source we reproduce
+    rather than fix (see README, HippoRAG 2 faithfulness notes)."""
+    return len(re.sub(r"[^A-Za-z0-9]", "", entity)) <= 2
 
 from ..prompts import (openie_prompt, parse_entities, parse_triples,
                        passage_ner_prompt, query_ner_prompt)
@@ -247,15 +257,22 @@ class HippoRAG(Method):
     def _add_synonym_edges(nodes, node_emb, rows, cols, weights, *, threshold) -> int:
         """Add an edge between entity nodes whose embeddings are >= threshold cosine.
         node_emb is L2-normalized, so the dot product is cosine. Mutates rows/cols/
-        weights in place and returns the number of synonym edges added."""
+        weights in place and returns the number of synonym edges added.
+
+        Faithful to upstream HippoRAG's only entity filter: an entity whose
+        alphanumeric-only form is <=2 chars never participates in synonymy (see
+        `_too_short_for_synonym`). Dates/numbers are NOT filtered."""
         n = len(nodes)
         if n < 2:
             return 0
+        eligible = [not _too_short_for_synonym(name) for name in nodes]
         existing = {(a, b) if a < b else (b, a) for a, b in zip(rows, cols)}
         sims = node_emb @ node_emb.T
         added = 0
         iu = np.triu_indices(n, k=1)
         for a, b in zip(*iu):
+            if not (eligible[a] and eligible[b]):
+                continue
             s = float(sims[a, b])
             if s >= threshold and (a, b) not in existing:
                 rows.append(int(a))
