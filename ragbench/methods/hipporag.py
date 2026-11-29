@@ -254,10 +254,17 @@ class HippoRAG(Method):
                           node_emb=node_emb, pid_text=pid_text, stats=stats)
 
     @staticmethod
-    def _add_synonym_edges(nodes, node_emb, rows, cols, weights, *, threshold) -> int:
+    def _add_synonym_edges(nodes, node_emb, rows, cols, weights, *, threshold,
+                           query_batch=1024) -> int:
         """Add an edge between entity nodes whose embeddings are >= threshold cosine.
         node_emb is L2-normalized, so the dot product is cosine. Mutates rows/cols/
         weights in place and returns the number of synonym edges added.
+
+        Memory: the full N x N similarity matrix is never materialized. Following
+        upstream HippoRAG's batched KNN (utils/embed_utils.retrieve_knn), similarities
+        are computed in query blocks of `query_batch` rows, so peak memory is
+        O(query_batch x N) instead of O(N^2). At N~=100k (MuSiQue main_1000) the dense
+        matrix would be ~40 GB (100000^2 x 4 bytes); a 1024-row block is ~0.4 GB.
 
         Faithful to upstream HippoRAG's only entity filter: an entity whose
         alphanumeric-only form is <=2 chars never participates in synonymy (see
@@ -265,20 +272,34 @@ class HippoRAG(Method):
         n = len(nodes)
         if n < 2:
             return 0
-        eligible = [not _too_short_for_synonym(name) for name in nodes]
+        eligible = np.array([not _too_short_for_synonym(name) for name in nodes])
+        if not eligible.any():
+            return 0
         existing = {(a, b) if a < b else (b, a) for a, b in zip(rows, cols)}
-        sims = node_emb @ node_emb.T
+        emb = node_emb.astype(np.float32, copy=False)
         added = 0
-        iu = np.triu_indices(n, k=1)
-        for a, b in zip(*iu):
-            if not (eligible[a] and eligible[b]):
-                continue
-            s = float(sims[a, b])
-            if s >= threshold and (a, b) not in existing:
-                rows.append(int(a))
-                cols.append(int(b))
-                weights.append(s)
-                added += 1
+        for start in range(0, n, query_batch):
+            stop = min(start + query_batch, n)
+            # block of similarities: (block_rows, n). Only upper triangle (key > row)
+            # is considered, so each unordered pair is seen once.
+            block = emb[start:stop] @ emb.T                      # O(query_batch x N)
+            for r in range(start, stop):
+                if not eligible[r]:
+                    continue
+                srow = block[r - start]
+                # candidates: key index strictly greater than r, eligible, >= threshold
+                cand = np.nonzero(srow[r + 1:] >= threshold)[0]
+                for off in cand:
+                    b = r + 1 + int(off)
+                    if not eligible[b]:
+                        continue
+                    if (r, b) in existing:
+                        continue
+                    rows.append(r)
+                    cols.append(b)
+                    weights.append(float(srow[b]))
+                    added += 1
+            del block
         return added
 
     # ---------------------------------------------------------------- answer

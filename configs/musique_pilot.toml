@@ -102,4 +102,17 @@ top_k = 10
 max_context_tokens = 2000
 
 [[methods]]
+name = "hipporag"            # HippoRAG v1: OpenIE graph + query-NER linking + PPR
+synonym_threshold = 0.8
+top_k = 10
+max_context_tokens = 2000
+
+[[methods]]
+name = "hipporag2"           # HippoRAG 2: passage nodes + fact filter + DPR-blended PPR
+synonym_threshold = 0.8
+top_k = 10
+passage_node_weight = 0.05
+max_context_tokens = 2000
+
+[[methods]]
 name = "full_context"        # all 20 paragraphs of the question (reference point)
