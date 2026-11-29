@@ -169,7 +169,8 @@ class HippoRAG2(Method):
 
     DEFAULTS = {
         "synonym_threshold": 0.8,     # cosine; add synonym edges at/above this
-        "exclude_date_synonyms": False,  # ablation: drop date<->date synonym edges (not upstream)
+        "exclude_date_synonyms": False,     # ablation: drop date<->date synonym edges (not upstream)
+        "exclude_numeric_synonyms": False,  # ablation: drop numeric synonym edges (superset of dates)
         "top_k": 10,                  # passages used as context
         "ppr_damping": 0.5,           # NetworkX alpha
         "ppr_max_iter": 100,
@@ -194,7 +195,7 @@ class HippoRAG2(Method):
         self._v1 = HippoRAG(dict(params), llm, embedder, qa_cfg)
 
     def index_params(self) -> dict:
-        keys = ["synonym_threshold", "exclude_date_synonyms",
+        keys = ["synonym_threshold", "exclude_date_synonyms", "exclude_numeric_synonyms",
                 "openie_max_tokens", "ner_max_tokens", "seed"]
         return {k: self.params[k] for k in keys}
 
@@ -232,7 +233,8 @@ class HippoRAG2(Method):
             num_synonym_edges = HippoRAG._add_synonym_edges(
                 nodes, node_emb, rows, cols, weights,
                 threshold=self.params["synonym_threshold"],
-                exclude_dates=self.params["exclude_date_synonyms"])
+                exclude_dates=self.params["exclude_date_synonyms"],
+                exclude_numeric=self.params["exclude_numeric_synonyms"])
 
         # Facts: one per triple, with entity node ids (-1 if canon not a node).
         facts: list[tuple[str, str, str]] = []

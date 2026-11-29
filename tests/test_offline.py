@@ -473,3 +473,59 @@ def test_exclude_date_synonyms_in_index_params():
         assert m_off.index_params()["exclude_date_synonyms"] is False
         assert m_on.index_params()["exclude_date_synonyms"] is True
         assert m_off.index_params() != m_on.index_params()
+
+
+# --------------------------------------------------------------------------- #
+# exclude_numeric_synonyms ablation (superset of dates): omit entities that are
+# punctuation+digits only, or have >2 digits. Keep letter entities with <=2 digits.
+# --------------------------------------------------------------------------- #
+from ragbench.methods.hipporag import _is_numeric_entity
+
+
+@pytest.mark.parametrize("s,expected", [
+    # punctuation + digits only -> omit
+    ("2,781,539", True), ("$223,500", True), ("11,659", True), ("48-52", True),
+    # more than 2 digits -> omit
+    ("base pair 45,464,007", True), ("48.8 c", True), ("1987", True),
+    ("119.8 f", True), ("rx j185635", True),
+    # letters with <=2 digits -> keep
+    ("19th hong kong film awards", False), ("5 x all-star", False), ("u2", False),
+    ("top 40", False), ("san josé", False), ("al-qaeda", False), ("barack obama", False),
+    ("", False),
+])
+def test_is_numeric_entity(s, expected):
+    assert _is_numeric_entity(s) is expected
+
+
+def test_exclude_numeric_synonyms_drops_numeric_edges():
+    # a numeric pair (>2 digits), a punctuation+digits pair, and a real name pair.
+    nodes = ["45,464,007", "45,794,835", "austria-hungary", "austria - hungary"]
+    emb = np.array([
+        [1.0, 0.0, 0.0],
+        [0.99, 0.14, 0.0],    # ~0.99 with the first number
+        [0.0, 0.0, 1.0],
+        [0.0, 0.14, 0.99],    # ~0.99 with austria-hungary
+    ], dtype=np.float32)
+    emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+
+    r, c, w = [], [], []
+    n_default = HippoRAG._add_synonym_edges(nodes, emb, r, c, w, threshold=0.8)
+    assert n_default == 2                       # both pairs linked by default
+
+    r2, c2, w2 = [], [], []
+    n_excl = HippoRAG._add_synonym_edges(nodes, emb, r2, c2, w2, threshold=0.8,
+                                         exclude_numeric=True)
+    assert n_excl == 1
+    edges = set(zip(r2, c2))
+    assert (0, 1) not in edges                  # numeric pair dropped
+    assert (2, 3) in edges                      # real name pair kept
+
+
+def test_exclude_numeric_synonyms_in_index_params():
+    from ragbench.methods.hipporag2 import HippoRAG2
+    for cls in (HippoRAG, HippoRAG2):
+        off = cls({}, None, None, {}).index_params()
+        on = cls({"exclude_numeric_synonyms": True}, None, None, {}).index_params()
+        assert off["exclude_numeric_synonyms"] is False
+        assert on["exclude_numeric_synonyms"] is True
+        assert off != on

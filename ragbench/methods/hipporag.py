@@ -73,6 +73,27 @@ def _is_date_entity(entity: str) -> bool:
         return True
     return False
 
+
+def _is_numeric_entity(entity: str) -> bool:
+    """Heuristic for the `exclude_numeric_synonyms` ablation (NOT upstream). True when
+    the entity is dominated by numbers and so clusters with other numbers by surface
+    form rather than meaning (dates, coordinates, temperatures, populations, money):
+
+      (a) no alphabetic character at all -- punctuation + digits only
+          ("2,781,539", "$223,500", "48-52"), OR
+      (b) more than 2 digit characters total ("base pair 45,464,007", "48.8 c", "1987").
+
+    Entities with letters and at most 2 digits are kept (e.g. "19th hong kong film
+    awards", "5 x all-star", "u2"), so genuine named entities survive."""
+    s = entity.strip()
+    if not s:
+        return False
+    if not any(c.isalpha() for c in s):
+        return True
+    if sum(c.isdigit() for c in s) > 2:
+        return True
+    return False
+
 from ..prompts import (openie_prompt, parse_entities, parse_triples,
                        passage_ner_prompt, query_ner_prompt)
 from .base import Method
@@ -201,7 +222,8 @@ class HippoRAG(Method):
 
     DEFAULTS = {
         "synonym_threshold": 0.8,     # cosine; add synonym edges at/above this
-        "exclude_date_synonyms": False,  # ablation: drop date<->date synonym edges (not upstream)
+        "exclude_date_synonyms": False,     # ablation: drop date<->date synonym edges (not upstream)
+        "exclude_numeric_synonyms": False,  # ablation: drop numeric synonym edges (superset of dates)
         "top_k": 10,                  # passages used as context
         "ppr_damping": 0.5,           # NetworkX alpha
         "ppr_max_iter": 100,
@@ -220,7 +242,7 @@ class HippoRAG(Method):
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
 
     def index_params(self) -> dict:
-        keys = ["synonym_threshold", "exclude_date_synonyms",
+        keys = ["synonym_threshold", "exclude_date_synonyms", "exclude_numeric_synonyms",
                 "openie_max_tokens", "ner_max_tokens", "seed"]
         return {k: self.params[k] for k in keys}
 
@@ -270,7 +292,8 @@ class HippoRAG(Method):
             num_synonym_edges = self._add_synonym_edges(
                 nodes, node_emb, rows, cols, weights,
                 threshold=self.params["synonym_threshold"],
-                exclude_dates=self.params["exclude_date_synonyms"])
+                exclude_dates=self.params["exclude_date_synonyms"],
+                exclude_numeric=self.params["exclude_numeric_synonyms"])
 
         stats = {
             "num_passages": len(passages),
@@ -287,7 +310,8 @@ class HippoRAG(Method):
 
     @staticmethod
     def _add_synonym_edges(nodes, node_emb, rows, cols, weights, *, threshold,
-                           query_batch=1024, exclude_dates=False) -> int:
+                           query_batch=1024, exclude_dates=False,
+                           exclude_numeric=False) -> int:
         """Add an edge between entity nodes whose embeddings are >= threshold cosine.
         node_emb is L2-normalized, so the dot product is cosine. Mutates rows/cols/
         weights in place and returns the number of synonym edges added.
@@ -304,13 +328,19 @@ class HippoRAG(Method):
 
         `exclude_dates` (ablation, NOT upstream): when True, date-like entities are
         also made ineligible for synonymy (see `_is_date_entity`), removing the ~80%
-        of MuSiQue synonym edges that join two unrelated dates."""
+        of MuSiQue synonym edges that join two unrelated dates.
+
+        `exclude_numeric` (ablation, NOT upstream): broader version of exclude_dates;
+        makes entities that are punctuation+digits only, or have >2 digits, ineligible
+        (see `_is_numeric_entity`), removing date, coordinate, temperature, population
+        and money noise while keeping letter entities with <=2 digits."""
         n = len(nodes)
         if n < 2:
             return 0
         eligible = np.array([
             not _too_short_for_synonym(name)
             and not (exclude_dates and _is_date_entity(name))
+            and not (exclude_numeric and _is_numeric_entity(name))
             for name in nodes])
         if not eligible.any():
             return 0
