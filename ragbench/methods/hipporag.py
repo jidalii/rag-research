@@ -44,6 +44,35 @@ def _too_short_for_synonym(entity: str) -> bool:
     rather than fix (see README, HippoRAG 2 faithfulness notes)."""
     return len(re.sub(r"[^A-Za-z0-9]", "", entity)) <= 2
 
+
+# Date detection for the optional `exclude_date_synonyms` ablation (NOT part of
+# upstream HippoRAG). On MuSiQue ~80% of synonym edges join two unrelated dates
+# (e.g. "1422" ~ "1423", "21 march" ~ "20 may"), because date strings share tokens
+# and cluster tightly in embedding space. This predicate flags such entities so the
+# ablation can keep them out of synonymy. Off by default to preserve the faithful
+# reproduction.
+_MONTHS = ("january february march april may june july august september october "
+           "november december jan feb mar apr jun jul aug sep sept oct nov dec").split()
+_MONTH_RE = re.compile(r"\b(" + "|".join(_MONTHS) + r")\b", re.I)
+_YEAR_RE = re.compile(r"\b(1[0-9]{3}|20[0-9]{2})\b")          # 1000-2099
+_NUM_DMY_RE = re.compile(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b")
+
+
+def _is_date_entity(entity: str) -> bool:
+    """Heuristic: True when the entity looks like a date -- a 4-digit year, a numeric
+    D/M/Y, or a month name alongside a digit ("3 july 2001", "july 24", "march 1987").
+    Used only by the `exclude_date_synonyms` ablation."""
+    s = entity.strip()
+    if not s:
+        return False
+    if _NUM_DMY_RE.search(s):
+        return True
+    if _YEAR_RE.search(s):
+        return True
+    if _MONTH_RE.search(s) and any(c.isdigit() for c in s):
+        return True
+    return False
+
 from ..prompts import (openie_prompt, parse_entities, parse_triples,
                        passage_ner_prompt, query_ner_prompt)
 from .base import Method
@@ -172,6 +201,7 @@ class HippoRAG(Method):
 
     DEFAULTS = {
         "synonym_threshold": 0.8,     # cosine; add synonym edges at/above this
+        "exclude_date_synonyms": False,  # ablation: drop date<->date synonym edges (not upstream)
         "top_k": 10,                  # passages used as context
         "ppr_damping": 0.5,           # NetworkX alpha
         "ppr_max_iter": 100,
@@ -190,7 +220,8 @@ class HippoRAG(Method):
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
 
     def index_params(self) -> dict:
-        keys = ["synonym_threshold", "openie_max_tokens", "ner_max_tokens", "seed"]
+        keys = ["synonym_threshold", "exclude_date_synonyms",
+                "openie_max_tokens", "ner_max_tokens", "seed"]
         return {k: self.params[k] for k in keys}
 
     # ------------------------------------------------------------------ build
@@ -238,7 +269,8 @@ class HippoRAG(Method):
             node_emb = np.asarray(self.embedder.embed(nodes, phase="index"), dtype=np.float32)
             num_synonym_edges = self._add_synonym_edges(
                 nodes, node_emb, rows, cols, weights,
-                threshold=self.params["synonym_threshold"])
+                threshold=self.params["synonym_threshold"],
+                exclude_dates=self.params["exclude_date_synonyms"])
 
         stats = {
             "num_passages": len(passages),
@@ -255,7 +287,7 @@ class HippoRAG(Method):
 
     @staticmethod
     def _add_synonym_edges(nodes, node_emb, rows, cols, weights, *, threshold,
-                           query_batch=1024) -> int:
+                           query_batch=1024, exclude_dates=False) -> int:
         """Add an edge between entity nodes whose embeddings are >= threshold cosine.
         node_emb is L2-normalized, so the dot product is cosine. Mutates rows/cols/
         weights in place and returns the number of synonym edges added.
@@ -268,11 +300,18 @@ class HippoRAG(Method):
 
         Faithful to upstream HippoRAG's only entity filter: an entity whose
         alphanumeric-only form is <=2 chars never participates in synonymy (see
-        `_too_short_for_synonym`). Dates/numbers are NOT filtered."""
+        `_too_short_for_synonym`). Dates/numbers are NOT filtered upstream.
+
+        `exclude_dates` (ablation, NOT upstream): when True, date-like entities are
+        also made ineligible for synonymy (see `_is_date_entity`), removing the ~80%
+        of MuSiQue synonym edges that join two unrelated dates."""
         n = len(nodes)
         if n < 2:
             return 0
-        eligible = np.array([not _too_short_for_synonym(name) for name in nodes])
+        eligible = np.array([
+            not _too_short_for_synonym(name)
+            and not (exclude_dates and _is_date_entity(name))
+            for name in nodes])
         if not eligible.any():
             return 0
         existing = {(a, b) if a < b else (b, a) for a, b in zip(rows, cols)}

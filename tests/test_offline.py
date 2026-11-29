@@ -416,3 +416,60 @@ def test_hipporag2_filter_keeps_nothing_falls_back_to_dpr():
     # DPR still returns passages
     assert len(out["retrieved_pids_expanded"]) >= 1
     assert all(p in {p.pid for p in corpus} for p in out["retrieved_pids"])
+
+
+# --------------------------------------------------------------------------- #
+# exclude_date_synonyms ablation (option 1): date-like entities can be made
+# ineligible for synonymy. Default off (faithful reproduction).
+# --------------------------------------------------------------------------- #
+from ragbench.methods.hipporag import _is_date_entity
+
+
+@pytest.mark.parametrize("s,expected", [
+    ("1987", True), ("1422", True), ("2001", True),
+    ("3 July 2001", True), ("july 24", True), ("march 1987", True),
+    ("21/03/1999", True), ("26 august 1474", True),
+    ("Barack Obama", False), ("Radio City", False), ("PlanetRadiocity.com", False),
+    ("", False), ("New Media", False),
+])
+def test_is_date_entity(s, expected):
+    assert _is_date_entity(s) is expected
+
+
+def test_exclude_date_synonyms_drops_date_edges():
+    # two near-duplicate dates + two near-duplicate names; force high similarity
+    # via hand-built embeddings so the test is deterministic (no model needed).
+    nodes = ["1422", "1423", "barack obama", "barack h obama"]
+    emb = np.array([
+        [1.0, 0.0, 0.0],     # 1422
+        [0.99, 0.14, 0.0],   # 1423  (cos ~0.99 with 1422)
+        [0.0, 0.0, 1.0],     # barack obama
+        [0.0, 0.14, 0.99],   # barack h obama (cos ~0.99 with barack obama)
+    ], dtype=np.float32)
+    emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+
+    # faithful default: both pairs become synonym edges
+    r, c, w = [], [], []
+    n_default = HippoRAG._add_synonym_edges(nodes, emb, r, c, w, threshold=0.8)
+    assert n_default == 2
+    assert (0, 1) in set(zip(r, c))   # date<->date edge present
+
+    # ablation on: the date<->date edge is dropped, the name<->name edge kept
+    r2, c2, w2 = [], [], []
+    n_excl = HippoRAG._add_synonym_edges(nodes, emb, r2, c2, w2, threshold=0.8,
+                                         exclude_dates=True)
+    assert n_excl == 1
+    edges = set(zip(r2, c2))
+    assert (0, 1) not in edges        # 1422<->1423 removed
+    assert (2, 3) in edges            # barack obama<->barack h obama kept
+
+
+def test_exclude_date_synonyms_in_index_params():
+    # the flag must be in the cache key so toggling it rebuilds the index
+    from ragbench.methods.hipporag2 import HippoRAG2
+    for cls in (HippoRAG, HippoRAG2):
+        m_off = cls({}, None, None, {})
+        m_on = cls({"exclude_date_synonyms": True}, None, None, {})
+        assert m_off.index_params()["exclude_date_synonyms"] is False
+        assert m_on.index_params()["exclude_date_synonyms"] is True
+        assert m_off.index_params() != m_on.index_params()
