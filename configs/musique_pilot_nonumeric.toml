@@ -1,0 +1,45 @@
+# Ablation: HippoRAG v2 on MuSiQue pilot_100 with NUMERIC synonym edges removed
+# (exclude_numeric_synonyms = true): entities that are punctuation+digits only, or
+# have >2 digits, are ineligible for synonymy. Superset of the date exclusion.
+# Compare against musique_pilot.toml (faithful) and musique_pilot_nodates.toml.
+#   .venv/bin/python -m ragbench.run configs/musique_pilot_nonumeric.toml --llm gpt-4o-mini
+
+[run]
+name = "musique_pilot_nonumeric"
+output_dir = "results"
+index_dir = "indexes"
+cache_indexes = true
+max_workers = 8
+seed = 0
+
+[dataset]
+name = "musique"
+path = "datasets/musique/musique_ans_v1.0_dev.jsonl"
+ids_file = "datasets/musique/subsets/pilot_100.txt"
+answerable_only = true
+corpus = "pooled"
+
+[embedding]
+provider = "local"
+model = "sentence-transformers/multi-qa-mpnet-base-cos-v1"
+
+[qa]
+answer_format = "short"
+max_answer_tokens = 256
+
+[[llms]]
+label = "gpt-4o-mini"
+provider = "openai"
+model = "gpt-4o-mini"
+temperature = 0.0
+price_input_per_m = 0.15
+price_output_per_m = 0.60
+price_cached_input_per_m = 0.075
+
+[[methods]]
+name = "hipporag2"
+synonym_threshold = 0.8
+exclude_numeric_synonyms = true
+top_k = 10
+passage_node_weight = 0.05
+max_context_tokens = 2000

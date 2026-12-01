@@ -35,6 +35,9 @@ name = "raptor"
 [[methods]]
 name = "hipporag"
 
+[[methods]]
+name = "hipporag2"
+
 [[llms]]
 label = "deepseek-flash"
 provider = "deepseek"

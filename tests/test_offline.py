@@ -231,3 +231,301 @@ def test_hipporag_answer_no_matching_entities_does_not_crash():
     out = m.answer(Example("q", "Who?", ["Paris"], []), idx)
     assert out["num_seed_nodes"] == 0
     assert out["retrieved_pids"] == [] and out["prediction"] == "Paris"
+
+
+# --------------------------------------------------------------------------- #
+# HippoRAG 2 fact-filter prompt + parser tests
+# --------------------------------------------------------------------------- #
+from ragbench.prompts import (fact_filter_prompt, parse_filtered_facts,
+                              _FACT_FILTER_SYSTEM, _FACT_FILTER_DEMOS)
+
+
+def test_fact_filter_prompt_folds_demos_and_input():
+    question = "Where does Alice live?"
+    facts = [("Alice", "lives in", "Paris"), ("Bob", "visited", "Rome")]
+    system, user = fact_filter_prompt(question, facts)
+    assert system == _FACT_FILTER_SYSTEM
+    # all 10 compiled demo questions are present
+    assert len(_FACT_FILTER_DEMOS) == 10
+    for demo in _FACT_FILTER_DEMOS:
+        assert demo["question"] in user
+    # the real question and the serialized candidate facts are present
+    assert question in user
+    assert '["Alice", "lives in", "Paris"]' in user
+    assert '["Bob", "visited", "Rome"]' in user
+
+
+def test_parse_filtered_facts_recovers_and_matches_back():
+    candidates = [("Alice", "lives in", "Paris"), ("Bob", "visited", "Rome"),
+                  ("Carol", "works at", "ACME")]
+    # well-formed response with whitespace/case variants of two candidates
+    raw = ('[[ ## fact_after_filter ## ]]\n'
+           '{"fact": [["alice", "lives  in", "paris"], ["BOB", "visited", "ROME"]]}\n\n'
+           '[[ ## completed ## ]]')
+    kept = parse_filtered_facts(raw, candidates)
+    assert kept == [("Alice", "lives in", "Paris"), ("Bob", "visited", "Rome")]
+
+
+def test_parse_filtered_facts_no_header_uses_whole_text():
+    candidates = [("Alice", "lives in", "Paris")]
+    raw = '{"fact": [["alice", "lives in", "paris"]]}'
+    assert parse_filtered_facts(raw, candidates) == [("Alice", "lives in", "Paris")]
+
+
+@pytest.mark.parametrize("junk", ["", "unknown", "{broken"])
+def test_parse_filtered_facts_junk_returns_empty(junk):
+    candidates = [("Alice", "lives in", "Paris")]
+    assert parse_filtered_facts(junk, candidates) == []
+
+
+def test_parse_filtered_facts_empty_candidates():
+    raw = '[[ ## fact_after_filter ## ]]\n{"fact": [["a", "b", "c"]]}\n\n[[ ## completed ## ]]'
+    assert parse_filtered_facts(raw, []) == []
+
+
+# --------------------------------------------------------------------------- #
+# HippoRAG 2 graph / scoring helpers
+# --------------------------------------------------------------------------- #
+from ragbench.methods.hipporag2 import (HippoRAG2, build_graph_v2, min_max_normalize,
+                                        score_facts, dpr_passages,
+                                        personalized_pagerank_weighted)
+
+
+def test_build_graph_v2_passage_edges_and_chunk_count():
+    extractions = [
+        ("p0", ["Alice", "Paris"], [("Alice", "lives in", "Paris")]),
+        ("p1", ["Bob", "paris"], [("Bob", "visited", "Paris")]),  # shared 'paris'
+    ]
+    (nodes, node_id, rows, cols, weights, node_pids,
+     ecc, pairs) = build_graph_v2(extractions)
+    paris = node_id["paris"]
+    # shared-entity merge: 'Paris'/'paris' collapse to one node in both passages
+    assert node_pids[paris] == {"p0", "p1"}
+    assert ecc[paris] == 2
+    assert ecc[node_id["alice"]] == 1
+    # passage<->entity edges deduped: p0 touches alice+paris, p1 touches bob+paris
+    assert ("p0", node_id["alice"]) in pairs
+    assert ("p0", paris) in pairs
+    assert ("p1", node_id["bob"]) in pairs
+    assert ("p1", paris) in pairs
+    assert len(pairs) == len(set(pairs)) == 4
+
+
+def test_min_max_normalize_and_scores():
+    assert np.allclose(min_max_normalize(np.array([0.0, 5.0, 10.0])), [0.0, 0.5, 1.0])
+    # all-equal -> zeros, empty -> empty
+    assert np.allclose(min_max_normalize(np.array([3.0, 3.0, 3.0])), [0.0, 0.0, 0.0])
+    assert min_max_normalize(np.array([])).shape == (0,)
+    q = np.array([1.0, 0.0], dtype=np.float32)
+    fe = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    assert np.allclose(score_facts(q, fe), [1.0, 0.0])
+    assert score_facts(q, np.zeros((0, 0))).shape == (0,)
+    # dpr: two passages, one on-axis one orthogonal -> normalized to [1, 0]
+    pe = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    assert np.allclose(dpr_passages(q, pe), [1.0, 0.0])
+    assert dpr_passages(q, np.zeros((0, 0))).shape == (0,)
+
+
+def test_personalized_pagerank_weighted_ranks_and_empty():
+    # combined graph: entities 0,1 ; passage node 2 linked to entity 0.
+    rows, cols, weights = [0, 2], [1, 0], [1.0, 1.0]
+    ppr = personalized_pagerank_weighted(3, rows, cols, weights, {0: 1.0},
+                                         alpha=0.5, max_iter=100, tol=1e-9)
+    # seeded node 0 keeps the most mass; its neighbours get less
+    assert ppr[0] > ppr[1] and ppr[0] > ppr[2]
+    # empty / non-positive personalization -> {}
+    assert personalized_pagerank_weighted(3, rows, cols, weights, {},
+                                          alpha=0.5, max_iter=100, tol=1e-9) == {}
+    assert personalized_pagerank_weighted(3, rows, cols, weights, {0: 0.0},
+                                          alpha=0.5, max_iter=100, tol=1e-9) == {}
+
+
+# --------------------------------------------------------------------------- #
+# HippoRAG 2 end-to-end (needs the MuSiQue dev file, like the v1/raptor tests)
+# --------------------------------------------------------------------------- #
+class Hippo2FakeLLM(LLMClient):
+    """Canned NER / OpenIE / fact-filter / QA responses so HippoRAG 2 can be built
+    and queried offline. The three index/query prompts are distinguished by their
+    system string. `keep_nothing` makes the fact filter return an empty list."""
+
+    def __init__(self, keep_nothing=False):
+        super().__init__(LLMConfig(label="fake", provider="fake", model="fake"), UsageTracker())
+        self.keep_nothing = keep_nothing
+
+    def _generate(self, prompt, system, max_tokens):
+        u = Usage(calls=1, input_tokens=len(prompt) // 4, output_tokens=8)
+        if system and system.startswith("Your task is to extract named entities"):
+            return '{"named_entities": ["Alice", "Paris", "Alicia"]}', u, False
+        if system and "RDF" in system:
+            return '{"triples": [["Alice", "lives in", "Paris"]]}', u, False
+        if system and system.startswith("Your input fields are:"):
+            fact = "[]" if self.keep_nothing else '[["Alice", "lives in", "Paris"]]'
+            return ('[[ ## fact_after_filter ## ]]\n{"fact": ' + fact +
+                    '}\n\n[[ ## completed ## ]]'), u, False
+        return "Paris", u, False
+
+
+@pytest.mark.skipif(not DEV.exists(), reason="run scripts/prepare_data.py musique")
+def test_hipporag2_build_index_and_answer_roundtrip():
+    import pickle
+    from ragbench.embeddings import Embedder
+    ex, corpus = load_dataset({"name": "musique", "path": str(DEV), "limit": 3}, seed=0)
+    llm = Hippo2FakeLLM()
+    emb = Embedder({}, llm.tracker)
+    m = HippoRAG2({"synonym_threshold": 0.35, "index_workers": 2}, llm, emb, {})
+    idx = m.build_index(corpus)
+
+    # passage nodes + facts exist
+    assert idx.stats["num_passage_nodes"] == len(corpus)
+    assert idx.stats["num_facts"] >= 1
+    assert idx.stats["num_passage_edges"] >= 1
+    assert idx.stats["ner_openie_calls"] == 2 * len(corpus)
+
+    # index-phase LLM calls == 2 per passage (NER + OpenIE); the embedder records
+    # its own calls under "index": entity-nodes + facts + passages = 3 batches.
+    tr = llm.tracker.to_dict()["index"]
+    assert tr["calls"] == 2 * len(corpus) + 3
+
+    # picklable round-trip
+    idx2 = pickle.loads(pickle.dumps(idx))
+    assert idx2.pids == idx.pids and idx2.stats == idx.stats
+    assert idx2.facts == idx.facts
+
+    corpus_pids = {p.pid for p in corpus}
+    out = m.answer(ex[0], idx)
+    assert out["prediction"] == "Paris"
+    assert set(out["retrieved_pids"]) <= set(out["retrieved_pids_expanded"])
+    assert all(p in corpus_pids for p in out["retrieved_pids"])
+    assert out["context_tokens"] <= m.params["max_context_tokens"]
+    # facts were kept, and because every passage is seeded, PPR (not DPR) is used
+    assert out["num_facts_kept"] >= 1
+    assert out["used_dpr_fallback"] is False
+
+
+@pytest.mark.skipif(not DEV.exists(), reason="run scripts/prepare_data.py musique")
+def test_hipporag2_filter_keeps_nothing_falls_back_to_dpr():
+    from ragbench.embeddings import Embedder
+    ex, corpus = load_dataset({"name": "musique", "path": str(DEV), "limit": 3}, seed=0)
+    llm = Hippo2FakeLLM(keep_nothing=True)
+    emb = Embedder({}, llm.tracker)
+    m = HippoRAG2({"synonym_threshold": 0.35, "index_workers": 2}, llm, emb, {})
+    idx = m.build_index(corpus)
+    out = m.answer(ex[0], idx)
+    assert out["num_facts_kept"] == 0
+    assert out["used_dpr_fallback"] is True
+    # DPR still returns passages
+    assert len(out["retrieved_pids_expanded"]) >= 1
+    assert all(p in {p.pid for p in corpus} for p in out["retrieved_pids"])
+
+
+# --------------------------------------------------------------------------- #
+# exclude_date_synonyms ablation (option 1): date-like entities can be made
+# ineligible for synonymy. Default off (faithful reproduction).
+# --------------------------------------------------------------------------- #
+from ragbench.methods.hipporag import _is_date_entity
+
+
+@pytest.mark.parametrize("s,expected", [
+    ("1987", True), ("1422", True), ("2001", True),
+    ("3 July 2001", True), ("july 24", True), ("march 1987", True),
+    ("21/03/1999", True), ("26 august 1474", True),
+    ("Barack Obama", False), ("Radio City", False), ("PlanetRadiocity.com", False),
+    ("", False), ("New Media", False),
+])
+def test_is_date_entity(s, expected):
+    assert _is_date_entity(s) is expected
+
+
+def test_exclude_date_synonyms_drops_date_edges():
+    # two near-duplicate dates + two near-duplicate names; force high similarity
+    # via hand-built embeddings so the test is deterministic (no model needed).
+    nodes = ["1422", "1423", "barack obama", "barack h obama"]
+    emb = np.array([
+        [1.0, 0.0, 0.0],     # 1422
+        [0.99, 0.14, 0.0],   # 1423  (cos ~0.99 with 1422)
+        [0.0, 0.0, 1.0],     # barack obama
+        [0.0, 0.14, 0.99],   # barack h obama (cos ~0.99 with barack obama)
+    ], dtype=np.float32)
+    emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+
+    # faithful default: both pairs become synonym edges
+    r, c, w = [], [], []
+    n_default = HippoRAG._add_synonym_edges(nodes, emb, r, c, w, threshold=0.8)
+    assert n_default == 2
+    assert (0, 1) in set(zip(r, c))   # date<->date edge present
+
+    # ablation on: the date<->date edge is dropped, the name<->name edge kept
+    r2, c2, w2 = [], [], []
+    n_excl = HippoRAG._add_synonym_edges(nodes, emb, r2, c2, w2, threshold=0.8,
+                                         exclude_dates=True)
+    assert n_excl == 1
+    edges = set(zip(r2, c2))
+    assert (0, 1) not in edges        # 1422<->1423 removed
+    assert (2, 3) in edges            # barack obama<->barack h obama kept
+
+
+def test_exclude_date_synonyms_in_index_params():
+    # the flag must be in the cache key so toggling it rebuilds the index
+    from ragbench.methods.hipporag2 import HippoRAG2
+    for cls in (HippoRAG, HippoRAG2):
+        m_off = cls({}, None, None, {})
+        m_on = cls({"exclude_date_synonyms": True}, None, None, {})
+        assert m_off.index_params()["exclude_date_synonyms"] is False
+        assert m_on.index_params()["exclude_date_synonyms"] is True
+        assert m_off.index_params() != m_on.index_params()
+
+
+# --------------------------------------------------------------------------- #
+# exclude_numeric_synonyms ablation (superset of dates): omit entities that are
+# punctuation+digits only, or have >2 digits. Keep letter entities with <=2 digits.
+# --------------------------------------------------------------------------- #
+from ragbench.methods.hipporag import _is_numeric_entity
+
+
+@pytest.mark.parametrize("s,expected", [
+    # punctuation + digits only -> omit
+    ("2,781,539", True), ("$223,500", True), ("11,659", True), ("48-52", True),
+    # more than 2 digits -> omit
+    ("base pair 45,464,007", True), ("48.8 c", True), ("1987", True),
+    ("119.8 f", True), ("rx j185635", True),
+    # letters with <=2 digits -> keep
+    ("19th hong kong film awards", False), ("5 x all-star", False), ("u2", False),
+    ("top 40", False), ("san josé", False), ("al-qaeda", False), ("barack obama", False),
+    ("", False),
+])
+def test_is_numeric_entity(s, expected):
+    assert _is_numeric_entity(s) is expected
+
+
+def test_exclude_numeric_synonyms_drops_numeric_edges():
+    # a numeric pair (>2 digits), a punctuation+digits pair, and a real name pair.
+    nodes = ["45,464,007", "45,794,835", "austria-hungary", "austria - hungary"]
+    emb = np.array([
+        [1.0, 0.0, 0.0],
+        [0.99, 0.14, 0.0],    # ~0.99 with the first number
+        [0.0, 0.0, 1.0],
+        [0.0, 0.14, 0.99],    # ~0.99 with austria-hungary
+    ], dtype=np.float32)
+    emb /= np.linalg.norm(emb, axis=1, keepdims=True)
+
+    r, c, w = [], [], []
+    n_default = HippoRAG._add_synonym_edges(nodes, emb, r, c, w, threshold=0.8)
+    assert n_default == 2                       # both pairs linked by default
+
+    r2, c2, w2 = [], [], []
+    n_excl = HippoRAG._add_synonym_edges(nodes, emb, r2, c2, w2, threshold=0.8,
+                                         exclude_numeric=True)
+    assert n_excl == 1
+    edges = set(zip(r2, c2))
+    assert (0, 1) not in edges                  # numeric pair dropped
+    assert (2, 3) in edges                      # real name pair kept
+
+
+def test_exclude_numeric_synonyms_in_index_params():
+    from ragbench.methods.hipporag2 import HippoRAG2
+    for cls in (HippoRAG, HippoRAG2):
+        off = cls({}, None, None, {}).index_params()
+        on = cls({"exclude_numeric_synonyms": True}, None, None, {}).index_params()
+        assert off["exclude_numeric_synonyms"] is False
+        assert on["exclude_numeric_synonyms"] is True
+        assert off != on
