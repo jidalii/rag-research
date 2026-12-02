@@ -189,6 +189,10 @@ class HippoRAG2(Method):
         # (MultiHop-RAG articles exceed the budget). Not in the index key.
         "chunk_max_tokens": None,     # vanilla's splitter and size, e.g. 100
         "chunk_docs": 20,             # top-scored passages whose chunks compete
+        # Passage score. The paper ranks passages by their own PPR node score only;
+        # adding the PPR mass of every entity in the passage (our earlier default)
+        # favours entity-heavy passages (long lists). True reproduces the old runs.
+        "score_via_entities": False,
     }
 
     def __init__(self, params, llm, embedder, qa_cfg):
@@ -376,10 +380,11 @@ class HippoRAG2(Method):
             # entity-node subset routes mass to the passages that contain them
             ent_mass = {nid: m for nid, m in ppr.items() if nid < E}
             via_entities = score_passages(ent_mass, index.node_pids, index.pids)
+            add = self.params["score_via_entities"]
             scores = {}
             for i, pid in enumerate(index.pids):
                 own = ppr.get(passage_base + i, 0.0)
-                scores[pid] = own + via_entities.get(pid, 0.0)
+                scores[pid] = own + (via_entities.get(pid, 0.0) if add else 0.0)
 
         ranked = sorted(index.pids, key=lambda p: scores.get(p, 0.0), reverse=True)
         top = [p for p in ranked if scores.get(p, 0.0) > 0][: self.params["top_k"]]
