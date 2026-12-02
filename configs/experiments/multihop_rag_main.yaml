@@ -21,7 +21,7 @@ qa:
   max_answer_tokens: 256
 
 llm_overrides:
-  qwen3-8b: {num_ctx: 40960}       # full_context is capped at 32k; gold alone can reach 33k
+  qwen3-8b: {num_ctx: 8192}        # 40960 froze the 16 GB laptop; Qwen runs only <=4k prompts
 
 methods:
   - {name: llm_only}
@@ -37,5 +37,6 @@ methods:
     top_k: null
     sweep: {max_context_tokens: [1000, 2000, 4000]}
   - name: hipporag
+    extraction_cache: indexes/hipporag_extraction_cache.jsonl   # resumable build
     top_k: null
     sweep: {max_context_tokens: [1000, 2000, 4000]}

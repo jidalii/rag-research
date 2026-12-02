@@ -30,6 +30,18 @@ methods:
   - name: raptor
     top_k: null
     sweep: {max_context_tokens: [1000, 2000, 4000]}
-  # - name: hipporag
-  #   top_k: null
-  #   sweep: {max_context_tokens: [1000, 2000, 4000]}
+  - name: hipporag
+    extraction_cache: indexes/hipporag_extraction_cache.jsonl
+    top_k: null
+    sweep: {max_context_tokens: [1000, 2000, 4000]}
+  # HippoRAG v1 with query-time fixes (2026-12-01): seed weights 1/|passages| as in the
+  # paper, question-embedding seeds when no query entity links, skip passages that do
+  # not fit instead of stopping. Same index as `hipporag`.
+  - name: hipporag
+    label: hipporag_fix
+    extraction_cache: indexes/hipporag_extraction_cache.jsonl
+    top_k: null
+    node_specificity: true
+    seed_fallback: true
+    skip_oversized: true
+    sweep: {max_context_tokens: [1000, 2000, 4000]}

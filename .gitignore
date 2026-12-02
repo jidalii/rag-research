@@ -15,3 +15,6 @@ indexes/
 .ipynb_checkpoints
 .DS_Store
 .owncloudsync.log
+logs/
+indexes.zip
+*.zip

@@ -185,6 +185,10 @@ class HippoRAG2(Method):
         "filter_max_tokens": 1024,
         "index_workers": 8,           # threads for per-passage extraction
         "seed": 224,
+        # query-time: rank chunks of the top passages instead of whole passages
+        # (MultiHop-RAG articles exceed the budget). Not in the index key.
+        "chunk_max_tokens": None,     # vanilla's splitter and size, e.g. 100
+        "chunk_docs": 20,             # top-scored passages whose chunks compete
     }
 
     def __init__(self, params, llm, embedder, qa_cfg):
@@ -381,7 +385,12 @@ class HippoRAG2(Method):
         top = [p for p in ranked if scores.get(p, 0.0) > 0][: self.params["top_k"]]
         expanded = sorted(p for p, s in scores.items() if s > 0)
 
-        context, top, truncated = self._v1._build_context(index, top)
+        extra = {}
+        if self.params["chunk_max_tokens"]:
+            context, top, chunks = self._chunk_context(index, ranked, scores, q_emb)
+            truncated, extra["retrieved_chunks"] = None, chunks
+        else:
+            context, top, truncated = self._v1._build_context(index, top)
         pred, raw = self.generate_answer(ex.question, context or None)
         return {
             "prediction": pred,
@@ -393,4 +402,49 @@ class HippoRAG2(Method):
             "num_facts_kept": num_facts_kept,
             "used_dpr_fallback": used_dpr_fallback,
             "context_tokens": len(self.tokenizer.encode(context)) if context else 0,
+            **extra,
         }
+
+    def _chunks_of(self, index, pid):
+        """(texts, normalized embeddings) of a passage's chunks, cached per passage."""
+        from .vanilla_dos_slot import split_text
+        cache = self.__dict__.setdefault("_chunk_cache", {})
+        if pid not in cache:
+            texts = split_text(index.pid_text.get(pid, ""), self.tokenizer,
+                               self.params["chunk_max_tokens"])
+            emb = np.asarray(self.embedder.embed(texts), dtype=np.float32) if texts else \
+                np.zeros((0, 1), dtype=np.float32)
+            if emb.size:
+                emb /= np.linalg.norm(emb, axis=1, keepdims=True) + 1e-12
+            cache[pid] = (texts, emb)
+        return cache[pid]
+
+    def _chunk_context(self, index, ranked, scores, q_emb):
+        """Chunks of the top `chunk_docs` passages, scored by cosine to the question plus
+        the passage's min-max-normalized HippoRAG 2 score; fill the budget best first."""
+        docs = [p for p in ranked if scores.get(p, 0.0) > 0][: self.params["chunk_docs"]]
+        if not docs:
+            return "", [], []
+        ds = np.array([scores[p] for p in docs], dtype=np.float32)
+        dn = (ds - ds.min()) / (ds.max() - ds.min()) if ds.max() > ds.min() else np.ones_like(ds)
+        q = q_emb / (np.linalg.norm(q_emb) + 1e-12)
+        cands = []
+        for pid, w in zip(docs, dn):
+            texts, emb = self._chunks_of(index, pid)
+            if not texts:
+                continue
+            cos = emb @ q
+            cands.extend((float(c) + float(w), pid, i, t) for i, (c, t) in enumerate(zip(cos, texts)))
+        cands.sort(key=lambda c: -c[0])
+        budget = self.params["max_context_tokens"]
+        texts, chosen, used = [], [], 0
+        for _, pid, pos, t in cands:
+            n = len(self.tokenizer.encode(t))
+            if used + n > budget:
+                continue
+            texts.append(" ".join(t.splitlines()))
+            chosen.append([pid, pos])
+            used += n
+            if budget - used < 20:
+                break
+        return "\n\n".join(texts), list(dict.fromkeys(p for p, _ in chosen)), chosen

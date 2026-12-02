@@ -183,7 +183,8 @@ def validate_multihop_rag(dest: Path) -> dict:
 # Shared subsets
 # --------------------------------------------------------------------------- #
 def make_subset(name: str, subset: str, n: int, seed: int, stratify: bool,
-                exclude_types: list[str]) -> Path:
+                exclude_types: list[str], quota: dict[str, int] | None = None,
+                within: str | None = None) -> Path:
     from ragbench.datasets import load_dataset
     if name == "musique":
         cfg = {"name": "musique", "path": str(DATA / "musique/musique_ans_v1.0_dev.jsonl")}
@@ -191,8 +192,19 @@ def make_subset(name: str, subset: str, n: int, seed: int, stratify: bool,
         cfg = {"name": "multihop_rag", "path": str(DATA / "multihop_rag")}
     ex, _ = load_dataset(cfg)
     ex = [e for e in ex if e.meta.get("type") not in set(exclude_types)]
+    if within:  # sample from an existing subset, so results pair with runs on it
+        keep = {l.strip() for l in (DATA / name / "subsets" / f"{within}.txt").read_text()
+                .splitlines() if l.strip() and not l.startswith("#")}
+        ex = [e for e in ex if e.qid in keep]
     rng = random.Random(seed)
-    if stratify:  # proportional per question type, so small samples keep the mix
+    if quota:  # fixed number per question type (oversamples rare types)
+        picked = []
+        for t, k in sorted(quota.items()):
+            items = [e for e in ex if str(e.meta.get("type")) == t]
+            if k > len(items):
+                raise SystemExit(f"quota {t}={k} but only {len(items)} available")
+            picked += rng.sample(items, k)
+    elif stratify:  # proportional per question type, so small samples keep the mix
         groups: dict[str, list] = {}
         for e in ex:
             groups.setdefault(str(e.meta.get("type")), []).append(e)
@@ -210,7 +222,7 @@ def make_subset(name: str, subset: str, n: int, seed: int, stratify: bool,
     out = DATA / name / "subsets" / f"{subset}.txt"
     out.parent.mkdir(parents=True, exist_ok=True)
     header = (f"# {name} subset '{subset}': n={len(ids)} seed={seed} stratify={stratify} "
-              f"exclude_types={exclude_types}\n")
+              f"exclude_types={exclude_types} quota={quota} within={within}\n")
     out.write_text(header + "\n".join(ids) + "\n")
     print(f"wrote {out.relative_to(ROOT)} ({len(ids)} ids, "
           f"types {dict(Counter(str(e.meta.get('type')) for e in picked))})")
@@ -228,6 +240,9 @@ def main():
     ap.add_argument("--n", type=int, default=100)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-stratify", action="store_true")
+    ap.add_argument("--quota", nargs="*", default=[], metavar="TYPE=N",
+                    help="fixed count per question type, e.g. 2hop=100 4hop2=25")
+    ap.add_argument("--within", help="sample only from this existing subset (e.g. main_1000)")
     ap.add_argument("--exclude-types", nargs="*", default=[],
                     help="e.g. null_query for MultiHop-RAG")
     args = ap.parse_args()
@@ -239,8 +254,9 @@ def main():
         else:
             prepare_multihop_rag(args.verify)
         if args.subset:
+            quota = {k: int(v) for k, v in (q.split("=") for q in args.quota)} or None
             make_subset(name, args.subset, args.n, args.seed, not args.no_stratify,
-                        args.exclude_types)
+                        args.exclude_types, quota, args.within)
 
 
 if __name__ == "__main__":

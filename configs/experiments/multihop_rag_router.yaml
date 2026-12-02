@@ -1,0 +1,14 @@
+# Router catalog for the adaptive-raptor optimizer test (docs/experiment_setup.md section 13).
+# The 9 adaptive-raptor configs = RAPTOR strategy x context budget, reader DeepSeek, over the
+# same DeepSeek-built tree as the main run. collapsed@1000/@2000 are the main run's
+# raptor@1k/@2k (identical settings), so only the other 7 are answered here.
+extends: [configs/experiments/multihop_rag_deepseek.yaml]
+run: {name: multihop_rag_router}
+methods:
+  - {name: raptor, label: raptor_leaf_only@400, strategy: leaf_only, top_k: null, max_context_tokens: 400}
+  - {name: raptor, label: raptor_leaf_only@1000, strategy: leaf_only, top_k: null, max_context_tokens: 1000}
+  - {name: raptor, label: raptor_leaf_only@2000, strategy: leaf_only, top_k: null, max_context_tokens: 2000}
+  - {name: raptor, label: raptor_summary_only@400, strategy: summary_only, top_k: null, max_context_tokens: 400}
+  - {name: raptor, label: raptor_summary_only@1000, strategy: summary_only, top_k: null, max_context_tokens: 1000}
+  - {name: raptor, label: raptor_summary_only@2000, strategy: summary_only, top_k: null, max_context_tokens: 2000}
+  - {name: raptor, label: raptor_collapsed@400, strategy: collapsed, top_k: null, max_context_tokens: 400}

@@ -1,0 +1,30 @@
+# MuSiQue, local Qwen3 8B on a stratified 300-question subset of main_1000
+# (docs/experiment_setup.md, "Qwen subset"). Retrieval is over the main_1000 pooled corpus,
+# so the cached DeepSeek-built indexes are reused and results pair with the full runs.
+#
+# Safe run on the 16 GB laptop (time limit + memory guard):
+#   scripts/run_local_safe.sh configs/experiments/musique_qwen.yaml 6600
+extends: [musique_main.yaml]
+
+run:
+  name: musique_qwen
+  llm_labels: [qwen3-8b]
+  max_workers: 1
+
+dataset:
+  ids_file: datasets/musique/subsets/qwen_300.txt
+  corpus_ids_file: datasets/musique/subsets/main_1000.txt
+
+# Cheapest and most informative arms first: a time-limited run stops between questions
+# and resumes where it left off. 2k budgets and vanilla RAG are left out (vanilla only
+# reorders DOS's chunks); HippoRAG waits for its fixes.
+methods:
+  - {name: llm_only}
+  - {name: llm_only_decomposed}
+  - {name: oracle}
+  - {name: full_context}
+  - {name: llm_only, label: llm_only_cot, answer_format: cot, max_answer_tokens: 2048}
+  - {name: dos_rag, label: dos_rag@1k, top_k: null, max_context_tokens: 1000}
+  - {name: raptor, label: raptor@1k, top_k: null, max_context_tokens: 1000}
+  - {name: dos_rag, label: dos_rag@4k, top_k: null, max_context_tokens: 4000}
+  - {name: raptor, label: raptor@4k, top_k: null, max_context_tokens: 4000}

@@ -31,5 +31,6 @@ methods:
     top_k: null
     sweep: {max_context_tokens: [1000, 2000, 4000]}
   # - name: hipporag
+  #   extraction_cache: indexes/hipporag_extraction_cache.jsonl
   #   top_k: null
   #   sweep: {max_context_tokens: [1000, 2000, 4000]}

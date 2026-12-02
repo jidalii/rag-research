@@ -26,14 +26,51 @@ IRCoT-style multi-step retrieval.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
+from tqdm import tqdm
+
+
+class _ExtractionCache:
+    """Append-only jsonl {key, raw}; one instance per path, safe across threads."""
+    _instances: dict[str, "_ExtractionCache"] = {}
+    _guard = threading.Lock()
+
+    @classmethod
+    def get(cls, path: str) -> "_ExtractionCache":
+        with cls._guard:
+            if path not in cls._instances:
+                cls._instances[path] = cls(Path(path))
+            return cls._instances[path]
+
+    def __init__(self, path: Path):
+        self.path, self.lock, self.data = path, threading.Lock(), {}
+        if path.exists():
+            for line in path.read_text().splitlines():
+                try:
+                    d = json.loads(line)
+                    self.data[d["key"]] = d["raw"]
+                except (ValueError, KeyError):
+                    continue          # a line cut off by a crash
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+    def lookup(self, key: str):
+        return self.data.get(key)
+
+    def add(self, key: str, raw: str) -> None:
+        with self.lock:
+            self.data[key] = raw
+            with open(self.path, "a") as f:
+                f.write(json.dumps({"key": key, "raw": raw}, ensure_ascii=False) + "\n")
 
 
 def _too_short_for_synonym(entity: str) -> bool:
@@ -175,7 +212,8 @@ def build_graph(passage_extractions: list[tuple[str, list[str], list[tuple[str, 
 # Personalized PageRank (NetworkX) + passage scoring
 # --------------------------------------------------------------------------- #
 def personalized_pagerank(index: GraphIndex, seed_ids: list[int], *, alpha: float,
-                          max_iter: int, tol: float) -> dict[int, float]:
+                          max_iter: int, tol: float,
+                          seed_weights: dict[int, float] | None = None) -> dict[int, float]:
     """PPR over the (undirected) entity graph, restarting on seed_ids. Returns
     {node_id: score} for the nodes reachable; empty dict when there are no seeds."""
     import networkx as nx
@@ -191,7 +229,11 @@ def personalized_pagerank(index: GraphIndex, seed_ids: list[int], *, alpha: floa
             g[a][b]["weight"] = max(g[a][b]["weight"], w)
         else:
             g.add_edge(a, b, weight=w)
-    personalization = {s: 1.0 / len(seeds) for s in seeds}
+    if seed_weights:
+        tot = sum(seed_weights.get(s, 0.0) for s in seeds) or 1.0
+        personalization = {s: seed_weights.get(s, 0.0) / tot for s in seeds}
+    else:
+        personalization = {s: 1.0 / len(seeds) for s in seeds}
     try:
         return nx.pagerank(g, alpha=alpha, personalization=personalization,
                            max_iter=max_iter, tol=tol, weight="weight")
@@ -234,6 +276,15 @@ class HippoRAG(Method):
         "ner_max_tokens": 512,
         "index_workers": 8,           # threads for per-passage extraction
         "seed": 224,
+        # resumable extraction: raw NER/OpenIE outputs cached here (not part of the
+        # index key; null disables). Shared by hipporag and hipporag2.
+        "extraction_cache": None,   # e.g. indexes/hipporag_extraction_cache.jsonl
+        # query-time fixes (not in the index key; all off = the original runs)
+        "node_specificity": False,  # HippoRAG v1: weight each seed by 1/|passages it is in|
+        "seed_fallback": False,     # no query entity linked -> seed with the question embedding
+        "skip_oversized": False,    # skip a passage that does not fit, keep filling the budget
+        "chunk_max_tokens": None,   # rank chunks of the PPR passages (same splitter as vanilla)
+        "fallback_seeds": 5,        # nodes linked from the question embedding on fallback
     }
 
     def __init__(self, params, llm, embedder, qa_cfg):
@@ -247,15 +298,44 @@ class HippoRAG(Method):
         return {k: self.params[k] for k in keys}
 
     # ------------------------------------------------------------------ build
+    def _llm_id(self) -> list:
+        cfg = getattr(self.llm, "_cfg", None) or getattr(self.llm, "cfg", None)
+        return [getattr(cfg, "provider", None), getattr(cfg, "model", None),
+                getattr(cfg, "temperature", None)]
+
+    def _cached_generate(self, user: str, system: str, max_tokens: int) -> str:
+        """llm.generate with a persistent per-call cache (jsonl, append-only), keyed by
+        the index LLM, the exact prompt and max_tokens. A crashed index build (network
+        drop, killed process) then resumes from the passages already extracted instead
+        of paying for them again. Cached raw text is re-parsed, so parser changes apply."""
+        path = self.params.get("extraction_cache")
+        if not path:
+            return self.llm.generate(user, system=system, max_tokens=max_tokens, phase="index")
+        cache = _ExtractionCache.get(path)
+        key = hashlib.sha1(json.dumps([self._llm_id(), system, user, max_tokens])
+                           .encode()).hexdigest()
+        raw = cache.lookup(key)
+        if raw is None:
+            for attempt in range(20):     # ride out a network drop (~10 min) before failing
+                try:
+                    raw = self.llm.generate(user, system=system, max_tokens=max_tokens,
+                                            phase="index")
+                    break
+                except Exception as e:     # noqa: BLE001
+                    if "Connection" not in type(e).__name__ or attempt == 19:
+                        raise
+                    log.warning("index LLM connection error (%s); retrying in 30s", e)
+                    time.sleep(30)
+            cache.add(key, raw)
+        return raw
+
     def _extract(self, passage_text: str) -> tuple[list[str], list[tuple[str, str, str]], int]:
         """NER then post-NER OpenIE for one passage. Returns (entities, triples, n_calls)."""
         ner_sys, ner_user = passage_ner_prompt(passage_text)
-        ner_raw = self.llm.generate(ner_user, system=ner_sys,
-                                    max_tokens=self.params["ner_max_tokens"], phase="index")
+        ner_raw = self._cached_generate(ner_user, ner_sys, self.params["ner_max_tokens"])
         entities = parse_entities(ner_raw)
         oie_sys, oie_user = openie_prompt(passage_text, entities)
-        oie_raw = self.llm.generate(oie_user, system=oie_sys,
-                                    max_tokens=self.params["openie_max_tokens"], phase="index")
+        oie_raw = self._cached_generate(oie_user, oie_sys, self.params["openie_max_tokens"])
         triples = parse_triples(oie_raw)
         return entities, triples, 2
 
@@ -276,7 +356,9 @@ class HippoRAG(Method):
         # Extract triples from each passage
         workers = max(1, int(self.params["index_workers"]))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for i, pid, entities, triples in pool.map(work, enumerate(passages)):
+            for i, pid, entities, triples in tqdm(pool.map(work, enumerate(passages)),
+                                                  total=len(passages), desc="hipporag extract",
+                                                  mininterval=30):
                 if not entities and not triples:
                     parse_failures += 1
                 results[i] = (pid, entities, triples)
@@ -391,18 +473,33 @@ class HippoRAG(Method):
                                   max_tokens=self.params["ner_max_tokens"], phase="query")
         q_entities = parse_entities(q_raw)
         seed_ids = self._link_query_entities(index, q_entities)
+        used_fallback = False
+        if not seed_ids and self.params["seed_fallback"] and index.node_emb.shape[0]:
+            q = np.asarray(self.embedder.embed([ex.question]), dtype=np.float32)[0]
+            k = max(1, int(self.params["fallback_seeds"]))
+            seed_ids = [int(i) for i in np.argsort(-(index.node_emb @ q))[:k]]
+            used_fallback = True
 
+        seed_weights = None
+        if self.params["node_specificity"]:
+            seed_weights = {s: 1.0 / max(1, len(index.node_pids.get(s, ()))) for s in seed_ids}
         ppr = personalized_pagerank(index, seed_ids, alpha=self.params["ppr_damping"],
                                     max_iter=self.params["ppr_max_iter"],
-                                    tol=self.params["ppr_tol"])
+                                    tol=self.params["ppr_tol"], seed_weights=seed_weights)
         scores = score_passages(ppr, index.node_pids, index.pids)
 
         ranked = sorted(index.pids, key=lambda p: scores.get(p, 0.0), reverse=True)
-        top = [p for p in ranked if scores.get(p, 0.0) > 0][: self.params["top_k"]]
-        expanded = sorted(p for p, s in scores.items() if s > 0)
-
-        # only passages that actually made it into the context count as retrieved
-        context, top, truncated = self._build_context(index, top)
+        positive = [p for p in ranked if scores.get(p, 0.0) > 0]
+        expanded = sorted(positive)
+        out = {}
+        if self.params["chunk_max_tokens"]:
+            context, top, chunks = self._chunk_context(index, positive, ppr, scores)
+            out["retrieved_chunks"] = chunks
+            truncated = None
+        else:
+            top = positive if self.params["top_k"] is None else positive[: self.params["top_k"]]
+            # only passages that actually made it into the context count as retrieved
+            context, top, truncated = self._build_context(index, top)
         pred, raw = self.generate_answer(ex.question, context or None)
         return {
             "prediction": pred,
@@ -412,8 +509,52 @@ class HippoRAG(Method):
             "truncated_passage": truncated,
             "num_query_entities": len(q_entities),
             "num_seed_nodes": len(seed_ids),
+            "seed_fallback": used_fallback,
             "context_tokens": len(self.tokenizer.encode(context)) if context else 0,
+            **out,
         }
+
+    def _pid_nodes(self, index: GraphIndex) -> dict[str, list[int]]:
+        cache = getattr(self, "_pid_nodes_cache", None)
+        if cache is None or cache[0] is not index:
+            inv: dict[str, list[int]] = {}
+            for nid, pids in index.node_pids.items():
+                for pid in pids:
+                    inv.setdefault(pid, []).append(nid)
+            self._pid_nodes_cache = cache = (index, inv)
+        return cache[1]
+
+    def _chunk_context(self, index: GraphIndex, pids: list[str], ppr: dict, scores: dict,
+                       max_docs: int = 50):
+        """Split the top PPR passages into chunks (vanilla's splitter and size); a chunk's
+        score is the PPR mass of the passage's entities that occur in the chunk, with the
+        passage score as tie-break. Chunks fill the budget best first."""
+        from .vanilla_dos_slot import split_text
+        pid_nodes = self._pid_nodes(index)
+        cands = []
+        for pid in pids[:max_docs]:
+            text = index.pid_text.get(pid, "")
+            ents = [(index.nodes[n], ppr.get(n, 0.0)) for n in pid_nodes.get(pid, ())]
+            ents = [(e, m) for e, m in ents if m > 0 and len(e) > 2]
+            for pos, piece in enumerate(split_text(text, self.tokenizer,
+                                                   self.params["chunk_max_tokens"])):
+                low = canon(piece)
+                mass = sum(m for e, m in ents if e in low)
+                cands.append((mass + 1e-3 * scores.get(pid, 0.0), pid, pos, piece))
+        cands.sort(key=lambda c: -c[0])
+        budget = self.params["max_context_tokens"]
+        texts, chosen, used = [], [], 0
+        for _, pid, pos, piece in cands:
+            n = len(self.tokenizer.encode(piece))
+            if used + n > budget:
+                continue
+            texts.append(" ".join(piece.splitlines()))
+            chosen.append([pid, pos])
+            used += n
+            if budget - used < 20:
+                break
+        top = list(dict.fromkeys(pid for pid, _ in chosen))
+        return "\n\n".join(texts), top, chosen
 
     def _build_context(self, index: GraphIndex, pids: list[str]):
         """Highest-PPR passages until the token budget runs out. A passage longer than
@@ -427,10 +568,13 @@ class HippoRAG(Method):
                 continue
             toks = self.tokenizer.encode(text)
             if used + len(toks) > budget:
-                if not chosen:  # first passage alone is over budget: keep its start
+                if not chosen and not self.params["skip_oversized"]:
+                    # first passage alone is over budget: keep its start
                     texts.append(self.tokenizer.decode(toks[:budget]))
                     chosen.append(pid)
                     truncated = pid
+                if self.params["skip_oversized"]:
+                    continue
                 break
             texts.append(text)
             chosen.append(pid)

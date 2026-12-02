@@ -305,3 +305,80 @@ every model.
 | D8 | HippoRAG on MHR | extract per 512-token chunk, since `openie_max_tokens` = 1024 cannot cover a 16k-token article (Micah) | per article, as now |
 | D9 | Thinking arm for H4 | add DeepSeek with thinking on for the three `llm_only*` arms (cheap) | no thinking arm |
 | D10 | Judge calibration labellers | two teammates, 100 answers each, same set | one labeller |
+
+## 12. Local Qwen subset (fixed before any Qwen results, 2026-11-29)
+
+The full matrix would take about a week on the 16 GB laptop, and a 40k-token context froze
+it. Qwen3 8B therefore runs a reduced design, fixed here before its results are seen.
+
+- **Questions (MuSiQue):** `subsets/qwen_300.txt`, a seeded (seed 0) sample of `main_1000`
+  with a fixed count per type: 2hop 100, 3hop1 60, 3hop2 40, 4hop1 50, 4hop2 25, 4hop3 25.
+  Rare 4-hop types are oversampled; overall accuracy is reweighted to `main_1000`'s type mix.
+  Retrieval is still over the `main_1000` pooled corpus (`dataset.corpus_ids_file`), so the
+  shared indexes are reused and every answer pairs with the DeepSeek / GPT answer.
+- **Arms:** `llm_only`, `llm_only_decomposed`, `oracle`, `full_context` (about 2.2k tokens on
+  MuSiQue), `llm_only_cot`, DOS RAG and RAPTOR at 1k and 4k. Left out: 2k budgets and vanilla
+  RAG (same chunks as DOS in another order; within noise of DOS for DeepSeek), and HippoRAG
+  until its fixes land.
+- **Why this is not biased:** arms are dropped whole and no question is dropped for being
+  long, so every Qwen number is paired and comparable. Cross-model claims use only arms all
+  models ran. Retrieval metrics (recall by hop, gold retrieved) are reader-independent and
+  come from the full runs.
+- **MultiHop-RAG (later):** 150 questions stratified by query type and yes/no vs entity
+  answer; arms `llm_only` and DOS / RAPTOR at 1k and 4k. `full_context` and `oracle` need
+  more context than the laptop can hold (gold evidence alone is under 6k tokens for only 65%
+  of questions), so they are not run for Qwen rather than run on short-evidence questions only.
+- **Safety:** `scripts/run_local_safe.sh` runs with `num_ctx` 8192, one request at a time, low
+  priority, a time limit and a stop below 12% free memory, and unloads the model at the end.
+
+## 13. Adaptive-RAPTOR optimizer on multi-hop data (fixed before any results, 2026-12-01)
+
+Question: does the per-question router from `../adaptive-raptor` (an LLM profile of the
+question -> a table of P(config is good) -> the cheapest config above a threshold θ) beat
+fixed RAPTOR configurations at the same cost on MuSiQue and MultiHop-RAG? On QASPER it did
+not (about −4 F1 against a matched-cost fixed mix).
+
+- **Catalog:** the 9 adaptive-raptor configs, RAPTOR strategy `leaf_only` (layer 0 only) /
+  `summary_only` (layers ≥ 1) / `collapsed` (all) × context budget 400 / 1000 / 2000, over
+  the DeepSeek-built tree of the main run, reader DeepSeek, `main_1000`. collapsed@1000 and
+  @2000 are the main run's `raptor@1k` / `raptor@2k` (identical settings); the other 7 come
+  from `configs/experiments/{musique,multihop_rag}_router.yaml`. MultiHop-RAG is scored on
+  the answerable questions only, as in the main analysis.
+- **Score per (question, config):** the LLM judge (0/1), primary; token F1 secondary.
+  Acceptable label: judge(q, c) = max over configs (ε = 0, as the score is binary). Questions
+  no config answers are left out of training, as in adaptive-raptor.
+- **Cost:** answer-call input + output tokens, plus the profiler's tokens for router arms.
+- **Profiler:** frozen `profile_v3`, DeepSeek flash, temperature 0, JSON, one retry; invalid
+  profile -> the router's fallback (collapsed@2000). The questions have no paper title, so
+  the title field is empty (the prompt text is then the same as with no title).
+- **R1, transfer:** the QASPER-trained checkpoint `router_train_llm_profile_table/
+  20261109T230225Z` (θ = 0.44, labels from upstream-prompt summaries) used as is: its
+  table, θ, cost order and fallback. Sensitivity: `router_train_dense_table/20261118T212415Z`.
+- **R2, in-domain:** the same model (ProfileTableModel, α = 5) trained on these labels with
+  2-fold cross-fitting (seeded split, stratified by question type): fit the table on one half,
+  calibrate θ on that half to the mean cost of collapsed@1000 (adaptive-raptor's target),
+  route the other half; swap. Every question is routed by a router that did not see it.
+- **Comparator:** the cost–accuracy frontier of the 9 fixed configs (upper hull), read at
+  the router's mean cost, i.e. the best fixed config or mix of two at the same cost, scored
+  per question as the mix's expected accuracy. Also reported: collapsed@1000 (RAPTOR as
+  published) and the per-question oracle pick (upper bound).
+- **Decision rule:** router − frontier, paired bootstrap (2000 resamples) 95% CI. Lower
+  bound > 0: the router helps. CI inside ±0.02: equivalent. Otherwise: worse. Per dataset
+  and router; R2 is the main test, R1 a transfer check.
+- **Cost:** about $1 of answer calls per dataset plus about $0.05 of profiling.
+
+**Results (2026-12-01, single look; `results/router_eval/*_report.json`).** Judge accuracy,
+router − matched-cost frontier of fixed configs, paired bootstrap 95% CI:
+
+| Router | MuSiQue (n = 1000) | MultiHop-RAG (n = 882) |
+|---|---|---|
+| R1 transfer (QASPER table) | −0.040 [−0.060, −0.022], 763 tok | −0.055 [−0.077, −0.033], 880 tok |
+| R1b transfer (dense table) | −0.126 [−0.153, −0.099], 736 tok | −0.049 [−0.073, −0.027], 875 tok |
+| R2 in-domain, cross-fit | −0.023 [−0.044, −0.004], 896 tok | −0.024 [−0.041, −0.007], 991 tok |
+
+All three are worse than fixed configurations at the same cost on both datasets (F1 agrees).
+The per-question oracle pick would reach 0.643 (MuSiQue) and 0.927 (MultiHop-RAG) against
+0.493 / 0.852 for the best fixed config, so the headroom exists but the question profile
+does not predict it. The frontier is made of leaf_only (MuSiQue) and leaf_only / collapsed
+(MultiHop-RAG); summary_only is the worst strategy on both. Profiles were unstable: turning
+JSON mode on changed 22–33% of them (`results/router_eval/no_json_mode/`).

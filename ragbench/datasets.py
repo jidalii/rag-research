@@ -111,6 +111,14 @@ def load_musique(cfg: dict, seed: int):
     scope = cfg.get("corpus", "pooled")
     if scope == "full":
         corpus = _dedup(p for r in all_rows for p in to_example(r).passages)
+    elif cfg.get("corpus_ids_file"):
+        # answer a subset, but retrieve over the corpus pooled from a larger question
+        # set (e.g. main_1000), so the index and the retrieval match the full runs
+        pool = _select(all_rows, {"ids_file": cfg["corpus_ids_file"]}, seed, key=lambda r: r["id"])
+        wanted = {ex.qid for ex in examples}
+        if not wanted <= {r["id"] for r in pool}:
+            raise ValueError("ids_file must be a subset of corpus_ids_file")
+        corpus = _dedup(p for r in pool for p in to_example(r).passages)
     else:  # pooled (and per_question, where the runner uses ex.passages instead)
         corpus = _dedup(p for ex in examples for p in ex.passages)
     return examples, corpus

@@ -25,6 +25,24 @@ methods:
   - name: raptor
     top_k: null
     sweep: {max_context_tokens: [1000, 2000, 4000]}
-  # - name: hipporag
-  #   top_k: null
-  #   sweep: {max_context_tokens: [1000, 2000, 4000]}
+  - name: hipporag
+    extraction_cache: indexes/hipporag_extraction_cache.jsonl
+    top_k: null
+    sweep: {max_context_tokens: [1000, 2000, 4000]}
+  # HippoRAG v1 with query-time fixes (2026-12-01): as in musique_deepseek.yaml, plus
+  # chunk-level context (articles exceed the budget). Same index as `hipporag`.
+  - name: hipporag
+    label: hipporag_fix
+    extraction_cache: indexes/hipporag_extraction_cache.jsonl
+    top_k: null
+    node_specificity: true
+    seed_fallback: true
+    skip_oversized: true
+    chunk_max_tokens: 100
+    sweep: {max_context_tokens: [1000, 2000, 4000]}
+  # HippoRAG 2, chunk-level context from its top 20 articles (cosine + graph score)
+  - name: hipporag2
+    extraction_cache: indexes/hipporag_extraction_cache.jsonl
+    top_k: null
+    chunk_max_tokens: 100
+    sweep: {max_context_tokens: [1000, 2000, 4000]}

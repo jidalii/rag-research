@@ -183,6 +183,23 @@ class RaptorIndex:
         return out
 
 
+def _layer_view(tree, strategy: str):
+    """The tree restricted to one strategy's layers (as adaptive-raptor's retrieval.py):
+    collapsed retrieval then ranks only those nodes. collapsed returns the tree itself."""
+    if strategy == "collapsed":
+        return tree
+    from raptor.tree_structures import Tree
+    if strategy == "leaf_only":
+        keep = {0}
+    elif strategy == "summary_only":
+        keep = {int(k) for k in tree.layer_to_nodes if int(k) >= 1}
+    else:
+        raise ValueError(f"unknown RAPTOR strategy {strategy!r}")
+    layer_to_nodes = {k: v for k, v in tree.layer_to_nodes.items() if int(k) in keep}
+    nodes = {n.index: n for v in layer_to_nodes.values() for n in v}
+    return Tree(nodes, tree.root_nodes, tree.leaf_nodes, tree.num_layers, layer_to_nodes)
+
+
 # --------------------------------------------------------------------------- #
 class Raptor(Method):
     name = "raptor"
@@ -203,6 +220,9 @@ class Raptor(Method):
         "seed": 224,
         # retrieval (upstream TreeRetriever.retrieve)
         "collapse_tree": True,
+        # which tree layers collapsed retrieval may use (adaptive-raptor catalog):
+        # collapsed = all layers (RAPTOR paper), leaf_only = layer 0, summary_only = layers >= 1
+        "strategy": "collapsed",
         "top_k": 10,
         "max_context_tokens": 2000,
     }
@@ -297,12 +317,12 @@ class Raptor(Method):
     def answer(self, ex, index: RaptorIndex):
         from raptor.tree_retriever import TreeRetriever, TreeRetrieverConfig
 
+        p = self.params
         retriever = TreeRetriever(
             TreeRetrieverConfig(tokenizer=self.tokenizer, context_embedding_model=EMB_KEY,
                                 embedding_model=self.emb_model),
-            index.tree,
+            _layer_view(index.tree, p["strategy"]),
         )
-        p = self.params
         context, info = retriever.retrieve(
             # top_k = None: the token budget alone decides how many nodes fit
             ex.question, top_k=p["top_k"] or 1_000_000, max_tokens=p["max_context_tokens"],
