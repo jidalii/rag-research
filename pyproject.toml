@@ -25,6 +25,9 @@ dependencies = [
   "transformers>=4.38",
 ]
 
+[project.optional-dependencies]
+plots = ["matplotlib>=3.8"]   # scripts/plot_results.py
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
