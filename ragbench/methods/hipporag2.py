@@ -189,6 +189,7 @@ class HippoRAG2(Method):
         # (MultiHop-RAG articles exceed the budget). Not in the index key.
         "chunk_max_tokens": None,     # vanilla's splitter and size, e.g. 100
         "chunk_docs": 20,             # top-scored passages whose chunks compete
+        "chunks_per_doc": None,       # chunk mode: at most this many chunks per passage (None = no cap)
         # Passage score. The paper ranks passages by their own PPR node score only;
         # adding the PPR mass of every entity in the passage (our earlier default)
         # favours entity-heavy passages (long lists). True reproduces the old runs.
@@ -394,6 +395,8 @@ class HippoRAG2(Method):
         if self.params["chunk_max_tokens"]:
             context, top, chunks = self._chunk_context(index, ranked, scores, q_emb)
             truncated, extra["retrieved_chunks"] = None, chunks
+            # passage ranking before chunk selection, to separate ranking from selection
+            extra["ranked_pids"] = [p for p in ranked[:50] if scores.get(p, 0.0) > 0]
         else:
             context, top, truncated = self._v1._build_context(index, top)
         pred, raw = self.generate_answer(ex.question, context or None)
@@ -443,12 +446,16 @@ class HippoRAG2(Method):
         cands.sort(key=lambda c: -c[0])
         budget = self.params["max_context_tokens"]
         texts, chosen, used = [], [], 0
+        cap, per_doc = self.params["chunks_per_doc"], {}
         for _, pid, pos, t in cands:
+            if cap and per_doc.get(pid, 0) >= cap:
+                continue
             n = len(self.tokenizer.encode(t))
             if used + n > budget:
                 continue
             texts.append(" ".join(t.splitlines()))
             chosen.append([pid, pos])
+            per_doc[pid] = per_doc.get(pid, 0) + 1
             used += n
             if budget - used < 20:
                 break
